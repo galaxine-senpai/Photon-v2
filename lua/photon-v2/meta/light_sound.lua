@@ -19,6 +19,126 @@ Sound.DSP = 118
 -- Sound.DSP = 1
 Sound.Muted = false
 
+-- Doppler settings. Speeds are in Source units per second; 13503 units/s is the
+-- speed of sound (343 m/s) at 1 unit = 1 inch.
+Sound.DopplerEnabled = true
+Sound.DopplerSpeedOfSound = 13503
+Sound.DopplerStrength = 1
+Sound.DopplerMinMultiplier = 0.75
+Sound.DopplerMaxMultiplier = 1.35
+Sound.DopplerPitchTransition = 0.05
+
+-- Time constant, in seconds, of the filter that smooths the measured speed.
+local dopplerSmoothing = 0.15
+-- No vehicle closes faster than this (about 340 mph). A faster reading is the camera
+-- jumping (a view change or a teleport) and is dropped.
+local dopplerMaxRadialSpeed = 6000
+-- Pitch changes smaller than this are not sent to the sound.
+local dopplerPitchStep = 0.25
+
+-- Only playing sounds are updated. One shared hook handles every sound element.
+local activeSounds = setmetatable( {}, { __mode = "k" } )
+
+-- Forgets the speed measurement, so the next sample starts a new one.
+local function resetDopplerTracking( element )
+	element.DopplerPreviousDistance = nil
+	element.DopplerPreviousTime = nil
+	element.DopplerRadialSpeed = nil
+end
+
+-- Forgets all Doppler state of a sound that has started or stopped.
+local function clearDoppler( element )
+	resetDopplerTracking( element )
+	element.DopplerMultiplier = nil
+	element.AppliedPitch = nil
+	element.PitchTransitionEnd = nil
+end
+
+-- Measures how fast the source and the listener close on each other from the change in
+-- distance between EyePos() and the source. GetVelocity() is not used, so a camera that
+-- moves on its own (a detached camera entity) is measured too.
+local function getDopplerMultiplier( element, listenerPos, now )
+	local distance = listenerPos:Distance( element.Parent:GetPos() )
+	local previousDistance = element.DopplerPreviousDistance
+	local previousTime = element.DopplerPreviousTime
+	element.DopplerPreviousDistance = distance
+	element.DopplerPreviousTime = now
+
+	local radialSpeed = element.DopplerRadialSpeed or 0
+
+	if ( previousDistance and previousTime ) then
+		local dt = now - previousTime
+		if ( dt > 0.0001 ) then
+			-- Positive while the distance shrinks (approaching).
+			local measured = ( previousDistance - distance ) / dt
+			if ( math.abs( measured ) <= dopplerMaxRadialSpeed ) then
+				-- Frame-to-frame differences are noisy (interpolation, uneven frame times),
+				-- so the speed is smoothed before it reaches the pitch.
+				radialSpeed = radialSpeed + ( measured - radialSpeed ) * ( 1 - math.exp( -dt / dopplerSmoothing ) )
+				element.DopplerRadialSpeed = radialSpeed
+			end
+		end
+	end
+
+	local c = element.DopplerSpeedOfSound
+	if ( c <= 0 ) then return 1 end
+
+	-- For an approaching source, c - radialSpeed gets smaller and the pitch rises.
+	local denominator = math.max( c - radialSpeed * element.DopplerStrength, c * 0.1 )
+	return math.Clamp( c / denominator, element.DopplerMinMultiplier, element.DopplerMaxMultiplier )
+end
+
+if ( CLIENT ) then
+	local dopplerEnabled = GetConVar( "ph2_enable_doppler" )
+	local dopplerOwnVehicle = GetConVar( "ph2_enable_doppler_own_vehicle" )
+
+	hook.Add( "Think", "Photon2:SoundElementDoppler", function()
+		local ply = LocalPlayer()
+		if ( not IsValid( ply ) ) then return end
+
+		-- Use the actual current view origin, including camera-entity views.
+		local listenerPos = EyePos()
+		local now = RealTime()
+		local enabled = dopplerEnabled:GetBool()
+
+		-- Sounds on the vehicle the player sits in (as driver or passenger) move with them,
+		-- so there is no shift to hear. Measuring one anyway picks up the third-person camera
+		-- orbiting the vehicle, and the siren warbles whenever the mouse moves.
+		local ownController
+		if ( enabled and not dopplerOwnVehicle:GetBool() ) then
+			local seat = ply:GetVehicle()
+			if ( IsValid( seat ) ) then ownController = seat:GetPhotonControllerFromAncestor() end
+		end
+
+		for element in pairs( activeSounds ) do
+			local patch = element.Sound
+			if ( not patch or not IsValid( element.Parent ) or not patch:IsPlaying() ) then
+				activeSounds[element] = nil
+				clearDoppler( element )
+			else
+				local multiplier = 1
+				if ( enabled and ( element.DopplerEnabled ~= false ) and not ( ownController and element.Component.PhotonController == ownController ) ) then
+					multiplier = getDopplerMultiplier( element, listenerPos, now )
+				else
+					resetDopplerTracking( element )
+				end
+				element.DopplerMultiplier = multiplier
+
+				-- A state change can start a pitch transition, which an update here would cut short.
+				if ( now >= ( element.PitchTransitionEnd or 0 ) ) then
+					local pitch = math.Clamp( ( element.Pitch or 100 ) * multiplier, 0, 255 )
+					local applied = element.AppliedPitch
+					-- Small changes are skipped, except the last one back to the sound's own pitch.
+					if ( ( not applied ) or ( math.abs( pitch - applied ) >= dopplerPitchStep ) or ( multiplier == 1 and pitch ~= applied ) ) then
+						patch:ChangePitch( pitch, element.DopplerPitchTransition )
+						element.AppliedPitch = pitch
+					end
+				end
+			end
+		end
+	end )
+end
+
 ---@param element PhotonElementSound
 ---@param template any
 function Sound.New( element, template )
@@ -36,7 +156,7 @@ Sound.States = {
 	},
 	["ON"] = {
 		Mute = false,
-		Play = true	
+		Play = true
 	},
 	["HORN"] = {
 		Mute = false,
@@ -118,6 +238,8 @@ function Sound:DeactivateNow()
 	self.Deactivate = false
 	if ( self.Sound ) then self.Sound:Stop() end
 	self.Sound = nil
+	activeSounds[self] = nil
+	clearDoppler( self )
 end
 
 function Sound:SetVolume( volume, transition )
@@ -130,7 +252,14 @@ end
 function Sound:SetPitch( pitch, transition )
 	transition = transition or 0
 	-- self.Pitch = pitch
-	if ( self.Sound ) then self.Sound:ChangePitch( pitch, transition ) end
+	if ( self.Sound ) then
+		-- The Doppler shift in effect carries through the change, and the Doppler hook
+		-- leaves the pitch alone until the transition has finished.
+		pitch = math.Clamp( pitch * ( self.DopplerMultiplier or 1 ), 0, 255 )
+		self.Sound:ChangePitch( pitch, transition )
+		self.AppliedPitch = pitch
+		self.PitchTransitionEnd = RealTime() + transition
+	end
 end
 
 function Sound:SetDSP( dsp )
@@ -161,19 +290,24 @@ function Sound:SetPlay( play )
 		if ( self.Sound and self.Sound:IsPlaying() ) then return end
 		if ( not self.File ) then return end
 		self.Sound:PlayEx( self.Volume, self.Pitch )
+		activeSounds[self] = true
+		clearDoppler( self )
+		self.AppliedPitch = self.Pitch
 		self.Parent:CallOnRemove( self.SoundIdentifier, function()
 			self:DeactivateNow()
 		end)
 		return
 	else
 		self.Playing = false
-		if ( self.Sound ) then 
+		if ( self.Sound ) then
 			self.Sound:FadeOut( 0 )
 			self.Sound:Stop()
 			self.Parent:RemoveCallOnRemove( self.SoundIdentifier )
+			activeSounds[self] = nil
+			clearDoppler( self )
 		end
 	end
-	
+
 end
 
 function Sound.OnLoad()

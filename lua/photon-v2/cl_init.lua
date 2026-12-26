@@ -16,6 +16,8 @@ include("cl_render_light_2d.lua")
 include("cl_render_light_mesh.lua")
 include("cl_render_light_bone.lua")
 include("cl_render_bloom.lua")
+include("cl_render_bloom_shader.lua")
+include("cl_render_bloom_refract.lua")
 include("sh_input.lua")
 include("cl_input.lua")
 
@@ -117,6 +119,10 @@ end
 hook.Add( "InitPostEntity", "Photon2:SirenDSPChannel", function()
 	timer.Create( "Photon2:MaintainDSP", 5, 0, Photon2.MaintainDSPChannels )
 	Photon2.MaintainDSPChannels()
+end)
+
+hook.Add( "PreDrawTranslucentRenderables", "Photon2:UpdateEyePos", function()
+	EyePos()
 end)
 
 local lastObserverUpdate = 0

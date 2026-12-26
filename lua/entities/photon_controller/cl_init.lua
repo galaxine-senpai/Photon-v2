@@ -183,7 +183,7 @@ end
 
 local darkMapThreshold = 0.2
 local darkMapMultiplier = 4
-local normalThreshold = 1.5
+local normalThreshold = 1.45
 
 function ENT:RefreshAmbient()
 	local mapAmbient = render.GetAmbientLightColor()
@@ -247,10 +247,6 @@ function ENT:RenderOverride()
 	if ( not self.DrawController ) then return end
 	self:DrawModel()
 end
-
--- hook.Add( "PreDrawTranslucentRenderables", "Photon2:UpdateEyePos", function()
--- 	EyePos()
--- end)
 
 function ENT:UpdateObserverVelocity(  )
 	self.LastPosition = self.LastPosition or self:GetPos()
